@@ -20,6 +20,7 @@ import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
+import openpi.policies.lingx_policy as lingx_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
@@ -62,6 +63,18 @@ class AssetsConfig:
 
 
 @dataclasses.dataclass(frozen=True)
+class LeRobotDataset:
+    """Configuration for a single LeRobot dataset in multi-dataset training."""
+
+    # LeRobot repo id or local path
+    repo_id: str
+    # Sampling weight for this dataset (must sum to 1.0 across all datasets)
+    weight: float
+    # Optional asset_id override for this specific dataset
+    asset_id: str | None = None
+
+
+@dataclasses.dataclass(frozen=True)
 class DataConfig:
     # LeRobot repo id. If None, fake data will be created.
     repo_id: str | None = None
@@ -96,6 +109,12 @@ class DataConfig:
     action_space: droid_rlds_dataset.DroidActionSpace | None = None
     # List of datasets to sample from: name, version, weight, and optionally filter_dict_path
     datasets: Sequence[droid_rlds_dataset.RLDSDataset] = ()
+    # List of LeRobot datasets for multi-dataset training (co-training)
+    lerobot_datasets: Sequence[LeRobotDataset] = ()
+    # Multi-dataset mode: "concat" (use all data) or "weighted" (sample by weight)
+    # - "concat": Concatenate all datasets, every sample from every dataset will be used
+    # - "weighted": Sample from datasets according to weights (some data may be repeated/skipped)
+    multi_dataset_mode: Literal["concat", "weighted"] = "concat"
 
 
 class GroupFactory(Protocol):
@@ -356,6 +375,75 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class LeRobotLingXDataConfig(DataConfigFactory):
+    # 是否将动作转换为相对于当前状态的增量
+    extra_delta_transform: bool = False
+    # 原始数据集中动作字段的名称，在重组数据字段之前由 LeRobot 加载器使用
+    action_sequence_keys: Sequence[str] = ("action",)
+    state_desc: str = "joint"  # 状态表示形式："joint"（关节角）或 "eef"（末端位姿）
+    pose_type: str = "quat"  # 末端位姿的表示形式，目前支持 "quat"（四元数）
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        # 将数据集字段映射为后续数据变换所需的字段
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/image": "observation.images.top",
+                        "observation/left_wrist_image": "observation.images.left_wrist",
+                        "observation/right_wrist_image": "observation.images.right_wrist",
+                        "observation/state": "observation.state",
+                        "actions": "action",
+                        "prompt": "prompt",
+                    }
+                )
+            ]
+        )
+
+        data_transforms = _transforms.Group(
+            inputs=[lingx_policy.LingXInputs(
+                model_type=model_config.model_type,
+                state_desc=self.state_desc,
+                pose_type=self.pose_type
+                )],
+            outputs=[lingx_policy.LingXOutputs(action_dim=16)],
+        )
+        # joint 模式：左臂 7 个关节角、左夹爪 1 维、右臂 7 个关节角、右夹爪 1 维。
+        # eef 模式：每侧原始数据为 xyz、四元数和夹爪；模型输入改为 xyz、Rot6D 和夹爪。
+        if self.state_desc == "eef":
+            data_transforms = data_transforms.push(
+                inputs=[lingx_policy.LingXQuatToRot6D()],
+                outputs=[lingx_policy.LingXRot6DToQuat()],
+            )
+
+        # eef 模式下，先将绝对位姿编码为 Rot6D，再把动作转换为相对于当前状态的增量。
+        if self.extra_delta_transform and self.state_desc == "eef":
+            data_transforms = data_transforms.push(
+                inputs=[lingx_policy.LingXDeltaRot6DActions()],
+                outputs=[lingx_policy.LingXAbsoluteRot6DActions()],
+            )
+        elif self.extra_delta_transform:
+            delta_action_mask = _transforms.make_bool_mask(7, -1, 7, -1)
+
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask, state_desc=self.state_desc)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask, state_desc=self.state_desc)],
+            )
+
+        model_transforms = ModelTransformFactory()(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=self.action_sequence_keys,
+        )
+
+
+
+@dataclasses.dataclass(frozen=True)
 class RLDSDroidDataConfig(DataConfigFactory):
     """
     Config for training on DROID, using RLDS data format (for efficient training on larger datasets).
@@ -506,14 +594,14 @@ class TrainConfig:
     batch_size: int = 32
     # Number of workers to use for the data loader. Increasing this number will speed up data loading but
     # will increase memory and CPU usage.
-    num_workers: int = 2
+    num_workers: int = 8
     # Number of train steps (batches) to run.
-    num_train_steps: int = 30_000
+    num_train_steps: int = 50_000
 
     # How often (in steps) to log training metrics.
     log_interval: int = 100
     # How often (in steps) to save checkpoints.
-    save_interval: int = 1000
+    save_interval: int = 2500
     # If set, any existing checkpoints matching step % keep_period == 0 will not be deleted.
     keep_period: int | None = 5000
 
@@ -929,6 +1017,47 @@ _CONFIGS = [
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
         num_train_steps=20_000,
+    ),
+
+    #
+    # 灵犀双 7 自由度机械臂 + 单自由度夹爪 VLA 配置
+    #
+    TrainConfig(
+        name="pi05_lingx",
+        checkpoint_base_dir="/home/remote/models/checkpoint",
+        model=pi0_config.Pi0Config(
+            pi05=True, action_dim=32, action_horizon=30, max_token_len=256,
+        ),
+        data=LeRobotLingXDataConfig(
+            repo_id="lx_factory_check_1130_2_1_joint",  # 归一化统计和 checkpoint assets 的标识
+            base_config=DataConfig(
+                prompt_from_task=True,      # 从task中读取任务prompt
+                lerobot_datasets=(
+                    LeRobotDataset(
+                        repo_id="/home/remote/models/datasets/factory_check/1130_2_1",
+                        weight=1.0,  # concat模式下, weight无意义
+                    ),
+                ),
+                multi_dataset_mode="concat",  # 支持weighted(比例采样数据),concat(拼接所有数据)
+            ),
+            extra_delta_transform=True,     # 处理关节角度, action为delta值
+            state_desc = "joint",           # 姿态表示形式["joint", "eef"]
+            pose_type = "quat",             # 末端位姿表示形式["quat"], 四元数
+        ),
+        weight_loader=weight_loaders.PartialCheckpointWeightLoader(
+            "/home/remote/.cache/openpi/openpi-assets/checkpoints/pi05_base/params"
+        ),
+        resume=False,            # 是否恢复训练
+        overwrite=True,
+        num_train_steps=300_000,
+        batch_size=64,
+        wandb_enabled=True,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=300_000,
+            decay_lr=5e-6,
+        ),
     ),
     #
     # Debugging configs.

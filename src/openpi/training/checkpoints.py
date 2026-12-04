@@ -41,8 +41,11 @@ def initialize_checkpoint_dir(
         checkpoint_dir,
         item_handlers={
             "assets": CallbackHandler(),
-            "train_state": ocp.PyTreeCheckpointHandler(),
-            "params": ocp.PyTreeCheckpointHandler(),
+            # Bound device-to-host transfers during checkpoint serialization. Without
+            # this limit, saving the model and optimizer state can consume tens of GB
+            # of host RAM at once.
+            # "train_state": ocp.PyTreeCheckpointHandler(save_concurrent_gb=6),
+            "params": ocp.PyTreeCheckpointHandler(save_concurrent_gb=6),
         },
         options=ocp.CheckpointManagerOptions(
             max_to_keep=1,
@@ -80,7 +83,7 @@ def save_state(
         train_state, params = _split_params(state)
     items = {
         "assets": save_assets,
-        "train_state": train_state,
+        # "train_state": train_state,
         "params": {"params": params},
     }
     checkpoint_manager.save(step, items)

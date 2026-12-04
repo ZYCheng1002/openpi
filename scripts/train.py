@@ -1,6 +1,8 @@
 import dataclasses
+import datetime
 import functools
 import logging
+import pathlib
 import platform
 from typing import Any
 
@@ -29,7 +31,7 @@ import openpi.training.weight_loaders as _weight_loaders
 
 
 def init_logging():
-    """Custom logging format for better readability."""
+    """配置终端和按日期命名的文件日志。"""
     level_mapping = {"DEBUG": "D", "INFO": "I", "WARNING": "W", "ERROR": "E", "CRITICAL": "C"}
 
     class CustomFormatter(logging.Formatter):
@@ -42,9 +44,21 @@ def init_logging():
         datefmt="%H:%M:%S",
     )
 
+    log_dir = pathlib.Path("log")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"train_{datetime.datetime.now().strftime('%Y%m%d')}.log"
+
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(formatter)
+    file_handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
+    file_handler.setFormatter(formatter)
+
     logger = logging.getLogger()
     logger.setLevel(logging.INFO)
-    logger.handlers[0].setFormatter(formatter)
+    logger.handlers.clear()
+    logger.addHandler(console_handler)
+    logger.addHandler(file_handler)
+    logger.info("训练日志文件：%s", log_path.resolve())
 
 
 def init_wandb(config: _config.TrainConfig, *, resuming: bool, log_code: bool = False, enabled: bool = True):
@@ -52,17 +66,22 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, log_code: bool = 
         wandb.init(mode="disabled")
         return
 
+    # 训练期间只写入本地离线目录；需要上传时再手动运行 wandb sync。
+    wandb_dir = pathlib.Path("wandb").resolve()
+    wandb_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir = config.checkpoint_dir
     if not ckpt_dir.exists():
         raise FileNotFoundError(f"Checkpoint directory {ckpt_dir} does not exist.")
     if resuming:
         run_id = (ckpt_dir / "wandb_id.txt").read_text().strip()
-        wandb.init(id=run_id, resume="must", project=config.project_name)
+        wandb.init(id=run_id, resume="must", project=config.project_name, mode="offline", dir=str(wandb_dir))
     else:
         wandb.init(
             name=config.exp_name,
             config=dataclasses.asdict(config),
             project=config.project_name,
+            mode="offline",
+            dir=str(wandb_dir),
         )
         (ckpt_dir / "wandb_id.txt").write_text(wandb.run.id)
 

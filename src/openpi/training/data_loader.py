@@ -127,11 +127,187 @@ class FakeDataset(Dataset):
         return self._num_samples
 
 
+class ConcatLeRobotDataset(Dataset):
+    """将多个 LeRobot 数据集拼接，会使用每个数据集的全部数据"""
+
+    def __init__(
+        self,
+        datasets: list[Dataset],
+        prompt_transforms: list[_transforms.DataTransformFn] | None = None,
+    ):
+        """Create a concatenated multi-dataset.
+
+        Args:
+            datasets: List of LeRobot datasets to concatenate
+            prompt_transforms: Optional list of prompt transforms for each dataset
+        """
+        self._datasets = datasets
+        self._prompt_transforms = prompt_transforms or [lambda x: x] * len(datasets)
+
+        # Compute cumulative lengths for mapping indices to datasets
+        self._dataset_lengths = [len(d) for d in datasets]
+        self._cumulative_lengths = np.cumsum([0, *self._dataset_lengths])
+        self._total_length = sum(self._dataset_lengths)
+
+        logging.info(f"Created ConcatLeRobotDataset with {len(datasets)} datasets:")
+        for i, dataset in enumerate(datasets):
+            percentage = len(dataset) / self._total_length * 100
+            logging.info(f"  Dataset {i}: {len(dataset)} samples ({percentage:.1f}%)")
+        logging.info(f"  Total samples: {self._total_length} (all data included)")
+
+    def __getitem__(self, index: SupportsIndex) -> dict:
+        idx = index.__index__()
+
+        # Find which dataset this index belongs to
+        dataset_idx = int(np.searchsorted(self._cumulative_lengths[1:], idx, side="right"))
+        local_idx = int(idx - self._cumulative_lengths[dataset_idx])
+
+        sample = self._datasets[dataset_idx][local_idx]
+
+        # Apply dataset-specific prompt transform if available
+        if self._prompt_transforms[dataset_idx] is not None:
+            sample = self._prompt_transforms[dataset_idx](sample)
+
+        return sample
+
+    def __len__(self) -> int:
+        return self._total_length
+
+
+class MultiLeRobotDataset(Dataset):
+    """按指定权重从多个 LeRobot 数据进行采样的数据集"""
+
+    def __init__(
+        self,
+        datasets: list[Dataset],
+        weights: list[float],
+        prompt_transforms: list[_transforms.DataTransformFn] | None = None,
+    ):
+        """Create a multi-dataset sampler.
+
+        Args:
+            datasets: List of LeRobot datasets to sample from
+            weights: Sampling weights for each dataset (must sum to 1.0)
+            prompt_transforms: Optional list of prompt transforms for each dataset
+        """
+        if len(datasets) != len(weights):
+            raise ValueError(f"Number of datasets ({len(datasets)}) must match number of weights ({len(weights)})")
+
+        if not np.isclose(sum(weights), 1.0):
+            raise ValueError(f"Dataset weights must sum to 1.0, got {sum(weights)}")
+
+        self._datasets = datasets
+        self._weights = np.array(weights)
+        self._prompt_transforms = prompt_transforms or [lambda x: x] * len(datasets)
+
+        # Compute cumulative lengths for mapping indices to datasets
+        self._dataset_lengths = [len(d) for d in datasets]
+        self._total_length = sum(self._dataset_lengths)
+
+        # Precompute sampling probabilities and create a mapping
+        self._dataset_indices = []
+        self._local_indices = []
+
+        # Create index mapping based on weights
+        # We'll create a virtual dataset where indices are distributed according to weights
+        for dataset_idx, (dataset, weight) in enumerate(zip(datasets, weights, strict=False)):
+            num_samples = int(self._total_length * weight)
+            dataset_len = len(dataset)
+
+            # Generate indices for this dataset (with repetition if needed)
+            local_idxs = np.random.choice(dataset_len, size=num_samples, replace=True)
+
+            self._dataset_indices.extend([dataset_idx] * num_samples)
+            self._local_indices.extend(local_idxs.tolist())
+
+        logging.info(f"Created MultiLeRobotDataset with {len(datasets)} datasets (weighted sampling):")
+        for i, (dataset, weight) in enumerate(zip(datasets, weights, strict=False)):
+            logging.info(f"  Dataset {i}: {len(dataset)} samples, weight {weight:.2f}")
+        logging.info(f"  Total virtual samples: {len(self._dataset_indices)}")
+
+    def __getitem__(self, index: SupportsIndex) -> dict:
+        idx = index.__index__() % len(self._dataset_indices)
+        dataset_idx = self._dataset_indices[idx]
+        local_idx = self._local_indices[idx]
+
+        sample = self._datasets[dataset_idx][local_idx]
+
+        # Apply dataset-specific prompt transform if available
+        if self._prompt_transforms[dataset_idx] is not None:
+            sample = self._prompt_transforms[dataset_idx](sample)
+
+        return sample
+
+    def __len__(self) -> int:
+        return len(self._dataset_indices)
+
+
 def create_torch_dataset(
     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
 ) -> Dataset:
     """Create a dataset for training."""
     repo_id = data_config.repo_id
+    # 为了本地lerobot 数据加载使用
+    # Check if multi-dataset training is enabled
+    if data_config.lerobot_datasets:
+        multi_dataset_mode = data_config.multi_dataset_mode
+        logging.info(
+            f"Creating multi-dataset loader with {len(data_config.lerobot_datasets)} datasets (mode: {multi_dataset_mode})"
+        )
+
+        datasets = []
+        weights = []
+        prompt_transforms = []
+
+        for ds_config in data_config.lerobot_datasets:
+            # Create individual dataset
+            dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(ds_config.repo_id)
+            action_stride = 2  # 原始30Hz数据, 每隔两帧取一个action(用于提速)
+            dataset = lerobot_dataset.LeRobotDataset(
+                ds_config.repo_id,
+                delta_timestamps={
+                    key: [(t * action_stride) / dataset_meta.fps for t in range(action_horizon)]
+                    for key in data_config.action_sequence_keys
+                },
+            )
+
+            # Create prompt transform if needed
+            prompt_transform = None
+            if data_config.prompt_from_task:
+                tasks = dataset_meta.tasks
+
+                if isinstance(tasks, dict):
+                    """lerobot==v2.1"""
+                    task_mapping = tasks
+                else:
+                    """lerobot==v3.0"""
+                    task_mapping = {
+                        int(row["task_index"]): str(task)
+                        for task, row in tasks.iterrows()
+                    }
+
+                prompt_transform = _transforms.PromptFromLeRobotTask(task_mapping)
+
+            datasets.append(dataset)
+            weights.append(ds_config.weight)
+            prompt_transforms.append(prompt_transform)
+
+            logging.info(f"  - {ds_config.repo_id}: weight={ds_config.weight:.2f}, samples={len(dataset)}")
+
+        # Choose dataset type based on mode
+        if multi_dataset_mode == "concat":
+            # Concatenate mode: use all data from all datasets
+            return ConcatLeRobotDataset(datasets, prompt_transforms)
+        if multi_dataset_mode == "weighted":
+            # Weighted sampling mode: sample by weights
+            # Validate weights sum to 1.0
+            total_weight = sum(weights)
+            if not np.isclose(total_weight, 1.0):
+                raise ValueError(f"Dataset weights must sum to 1.0 in weighted mode, got {total_weight}")
+            return MultiLeRobotDataset(datasets, weights, prompt_transforms)
+        raise ValueError(f"Unknown multi_dataset_mode: {multi_dataset_mode}")
+
+    # Single dataset case (original behavior)
     if repo_id is None:
         raise ValueError("Repo ID is not set. Cannot create dataset.")
     if repo_id == "fake":

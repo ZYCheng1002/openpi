@@ -175,7 +175,9 @@ class Unnormalize(DataTransformFn):
     def _unnormalize_quantile(self, x, stats: NormStats):
         assert stats.q01 is not None
         assert stats.q99 is not None
-        q01, q99 = stats.q01, stats.q99
+        # q01, q99 = stats.q01, stats.q99
+        q01 = stats.q01[..., : x.shape[-1]]
+        q99 = stats.q99[..., : x.shape[-1]]
         if (dim := q01.shape[-1]) < x.shape[-1]:
             return np.concatenate([(x[..., :dim] + 1.0) / 2.0 * (q99 - q01 + 1e-6) + q01, x[..., dim:]], axis=-1)
         return (x + 1.0) / 2.0 * (q99 - q01 + 1e-6) + q01
@@ -200,6 +202,58 @@ class SubsampleActions(DataTransformFn):
         return data
 
 
+def _multiply_quats(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+    """Hamilton product of wxyz quaternions."""
+    lw, lv = left[..., :1], left[..., 1:]
+    rw, rv = right[..., :1], right[..., 1:]
+    return np.concatenate(
+        [lw * rw - np.sum(lv * rv, axis=-1, keepdims=True), lw * rv + rw * lv + np.cross(lv, rv)],
+        axis=-1,
+    )
+
+
+def _convert_eef_actions(data: DataDict, mask: Sequence[bool], *, absolute: bool) -> DataDict:
+    """Convert LingX xyz/quaternion actions using base-frame rotation increments.
+
+    Layout: left xyz/quaternion (7), left gripper (1), right xyz/quaternion (7), right gripper (1).
+    Each horizon step is relative to the observation: R_delta = R_action @ R_state.T.
+    Rotation groups must be masked together. Trailing model padding is preserved.
+    """
+    state = np.asarray(data["state"])
+    source = np.asarray(data["actions"])
+    mask = np.asarray(mask, dtype=bool)
+    if mask.ndim != 1 or state.shape[-1] < 16 or source.shape[-1] < 16:
+        raise ValueError("LingX eef conversion requires a 1D mask and at least 16 state/action dimensions")
+    dims = len(mask)
+    if dims > min(state.shape[-1], source.shape[-1]):
+        raise ValueError("Action mask exceeds state/action dimensions")
+    linear_mask = mask.copy()
+    rotation_slices = []
+    for start in (3, 11):
+        selected = mask[start : start + 4]
+        if selected.any():
+            if len(selected) != 4 or not selected.all():
+                raise ValueError("Each eef rotation group must be fully enabled or disabled in the mask")
+            rotation_slices.append(slice(start, start + 4))
+            linear_mask[start : start + 4] = False
+
+    actions = source.astype(np.result_type(source.dtype, np.float32), copy=True)
+    offset = np.expand_dims(np.where(linear_mask, state[..., :dims], 0), axis=-2)
+    actions[..., :dims] += offset if absolute else -offset
+    for rotation_slice in rotation_slices:
+        target = source[..., rotation_slice]
+        if target.size == 0:
+            continue
+        reference = np.broadcast_to(np.expand_dims(state[..., rotation_slice], axis=-2), target.shape)
+        r_state = reference / np.maximum(np.linalg.norm(reference, axis=-1, keepdims=True), 1e-8)
+        r_action = target / np.maximum(np.linalg.norm(target, axis=-1, keepdims=True), 1e-8)
+        if not absolute:
+            r_state = r_state * np.array([1, -1, -1, -1], dtype=r_state.dtype)
+        actions[..., rotation_slice] = _multiply_quats(r_action, r_state)
+    data["actions"] = actions
+    return data
+
+
 @dataclasses.dataclass(frozen=True)
 class DeltaActions(DataTransformFn):
     """Repacks absolute actions into delta action space."""
@@ -208,10 +262,16 @@ class DeltaActions(DataTransformFn):
     # can be smaller than the actual number of dimensions. If None, this transform is a no-op.
     # See `make_bool_mask` for more details.
     mask: Sequence[bool] | None
+    state_desc: str = "joint"  # "eef" uses the 16D LingX xyz/quaternion layout.
 
     def __call__(self, data: DataDict) -> DataDict:
         if "actions" not in data or self.mask is None:
             return data
+
+        if self.state_desc == "eef":
+            return _convert_eef_actions(data, self.mask, absolute=False)
+        if self.state_desc != "joint":
+            raise ValueError(f"Unsupported state description: {self.state_desc}")
 
         state, actions = data["state"], data["actions"]
         mask = np.asarray(self.mask)
@@ -231,9 +291,16 @@ class AbsoluteActions(DataTransformFn):
     # See `make_bool_mask` for more details.
     mask: Sequence[bool] | None
 
+    state_desc: str = "joint"  # Must match DeltaActions.
+
     def __call__(self, data: DataDict) -> DataDict:
         if "actions" not in data or self.mask is None:
             return data
+
+        if self.state_desc == "eef":
+            return _convert_eef_actions(data, self.mask, absolute=True)
+        if self.state_desc != "joint":
+            raise ValueError(f"Unsupported state description: {self.state_desc}")
 
         state, actions = data["state"], data["actions"]
         mask = np.asarray(self.mask)

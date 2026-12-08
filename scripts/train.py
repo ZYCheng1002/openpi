@@ -2,6 +2,7 @@ import dataclasses
 import datetime
 import functools
 import logging
+import os
 import pathlib
 import platform
 from typing import Any
@@ -31,7 +32,7 @@ import openpi.training.weight_loaders as _weight_loaders
 
 
 def init_logging():
-    """配置终端和按日期命名的文件日志。"""
+    """配置终端和按启动日期、时间命名的文件日志。"""
     level_mapping = {"DEBUG": "D", "INFO": "I", "WARNING": "W", "ERROR": "E", "CRITICAL": "C"}
 
     class CustomFormatter(logging.Formatter):
@@ -46,7 +47,8 @@ def init_logging():
 
     log_dir = pathlib.Path("log")
     log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / f"train_{datetime.datetime.now().strftime('%Y%m%d')}.log"
+    timestamp = os.environ.get("TRAIN_LOG_TIMESTAMP") or datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_path = log_dir / f"train_{timestamp}.log"
 
     console_handler = logging.StreamHandler()
     console_handler.setFormatter(formatter)
@@ -267,6 +269,9 @@ def main(config: _config.TrainConfig):
     )
 
     start_step = int(train_state.step)
+    # Limit progress messages independently of training metric logging.
+    if hasattr(tqdm.tqdm, "set_log_rate"):
+        tqdm.tqdm.set_log_rate(datetime.timedelta(minutes=5))
     pbar = tqdm.tqdm(
         range(start_step, config.num_train_steps),
         initial=start_step,
@@ -283,7 +288,7 @@ def main(config: _config.TrainConfig):
             stacked_infos = common_utils.stack_forest(infos)
             reduced_info = jax.device_get(jax.tree.map(jnp.mean, stacked_infos))
             info_str = ", ".join(f"{k}={v:.4f}" for k, v in reduced_info.items())
-            pbar.write(f"Step {step}: {info_str}")
+            logging.info("Step %d: %s", step, info_str)
             wandb.log(reduced_info, step=step)
             infos = []
         batch = next(data_iter)

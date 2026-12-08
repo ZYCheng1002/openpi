@@ -262,7 +262,7 @@ def create_torch_dataset(
         for ds_config in data_config.lerobot_datasets:
             # Create individual dataset
             dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(ds_config.repo_id)
-            action_stride = 2  # 原始30Hz数据, 每隔两帧取一个action(用于提速)
+            action_stride = 1  # 原始30Hz数据, 每隔两帧取一个action(用于提速)
             dataset = lerobot_dataset.LeRobotDataset(
                 ds_config.repo_id,
                 delta_timestamps={

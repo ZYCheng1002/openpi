@@ -1029,12 +1029,12 @@ _CONFIGS = [
             pi05=True, action_dim=32, action_horizon=30, max_token_len=256,
         ),
         data=LeRobotLingXDataConfig(
-            repo_id="lx_factory_check_1130_2_1_joint",  # 归一化统计和 checkpoint assets 的标识
+            repo_id="motor_check_v2",  # 归一化统计和 checkpoint assets 的标识
             base_config=DataConfig(
                 prompt_from_task=True,      # 从task中读取任务prompt
                 lerobot_datasets=(
                     LeRobotDataset(
-                        repo_id="/home/remote/models/datasets/factory_check/1130_2_1",
+                        repo_id="/home/remote/models/datasets/factory_check/factory_motor_v2",
                         weight=1.0,  # concat模式下, weight无意义
                     ),
                 ),

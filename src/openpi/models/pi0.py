@@ -16,6 +16,26 @@ from openpi.shared import array_typing as at
 logger = logging.getLogger("openpi")
 
 
+def ln_sample(
+    rng: at.KeyArrayLike,
+    shape: tuple,
+    alpha: float = 1.5,
+    sigma: float = 1.0,
+) -> at.Float[at.Array, "..."]:
+    """Logit-Normal (LN) noise time sampler.
+
+    Args:
+        rng: JAX random key.
+        shape: Output shape tuple.
+        alpha: Logit-normal shift.
+        sigma: Standard deviation of the logit-normal.
+    Returns:
+        Float array of shape ``shape`` with values in (0.001, 0.999).
+    """
+    z = jax.random.normal(rng, shape)
+    return jnp.clip(jax.nn.sigmoid(sigma * z - alpha), 0.001, 0.999)
+
+
 def make_attn_mask(input_mask, mask_ar):
     """Adapted from big_vision.
 
@@ -67,6 +87,8 @@ class Pi0(_model.BaseModel):
     def __init__(self, config: pi0_config.Pi0Config, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
+        self.ln_alpha = config.ln_alpha
+        self.ln_sigma = config.ln_sigma
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
         # TODO: rewrite gemma in NNX. For now, use bridge.
@@ -194,7 +216,9 @@ class Pi0(_model.BaseModel):
 
         batch_shape = actions.shape[:-2]
         noise = jax.random.normal(noise_rng, actions.shape)
-        time = jax.random.beta(time_rng, 1.5, 1, batch_shape) * 0.999 + 0.001
+        time = ln_sample(time_rng, batch_shape, self.ln_alpha, self.ln_sigma)
+        # 测试使用logit-morm效果
+        # time = jax.random.beta(time_rng, 1.5, 1, batch_shape) * 0.999 + 0.001
         time_expanded = time[..., None, None]
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions

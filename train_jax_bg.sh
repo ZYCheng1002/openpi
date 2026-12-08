@@ -9,8 +9,10 @@ if [[ -f "$pid_file" ]] && kill -0 "$(<"$pid_file")" 2>/dev/null; then
     exit 1
 fi
 
-# 训练日志由 scripts/train.py 写入 log/train_YYYYMMDD.log。
+# 统一启动时间，确保提示的路径与训练实际写入的日志一致。
+export TRAIN_LOG_TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
+# 训练日志由 scripts/train.py 写入 log/train_YYYYMMDD_HHMMSS.log。
 nohup setsid bash train_jax.sh "$@" >/dev/null 2>&1 </dev/null &
 echo "$!" > "$pid_file"
 echo "后台训练已启动，PID：$(<"$pid_file")"
-echo "查看日志：tail -f log/train_$(date +%Y%m%d).log"
+echo "查看日志：tail -f log/train_${TRAIN_LOG_TIMESTAMP}.log"
